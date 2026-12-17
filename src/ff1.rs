@@ -153,28 +153,44 @@ pub trait NumeralString: Sized {
 
     /// Concatenates two strings used for FF1 computations into a single numeral string.
     fn concat(a: Self::Ops, b: Self::Ops) -> Self;
+
+    #[doc(hidden)]
+    fn transform_for_ff1<CIPH: BlockCipherEncrypt, const DECRYPT: bool>(
+        &self,
+        rounds: private::Transform<'_, CIPH, DECRYPT>,
+    ) -> Self {
+        rounds.run_owned(self)
+    }
 }
 
-struct Prf<CIPH: BlockCipherEncrypt> {
-    state: cbc::Encryptor<CIPH>,
+mod private {
+    use super::Radix;
+
+    pub struct Transform<'a, CIPH, const DECRYPT: bool> {
+        pub(super) cipher: &'a CIPH,
+        pub(super) radix: &'a Radix,
+        pub(super) tweak: &'a [u8],
+        pub(super) length: usize,
+    }
+}
+
+struct Prf<'key, CIPH: BlockCipherEncrypt> {
+    state: cbc::Encryptor<&'key CIPH>,
     // Contains the output when offset = 0, and partial input otherwise
     buf: [Block<CIPH>; 1],
     offset: usize,
 }
 
-impl<CIPH: BlockCipherEncrypt + Clone> Prf<CIPH> {
-    fn fork(&self, ciph: &CIPH) -> Self {
+impl<'key, CIPH: BlockCipherEncrypt> Prf<'key, CIPH> {
+    fn fork(&self, ciph: &'key CIPH) -> Self {
         Self {
-            state: cbc::Encryptor::inner_iv_init(ciph.clone(), &self.state.iv_state()),
+            state: cbc::Encryptor::inner_iv_init(ciph, &self.state.iv_state()),
             buf: self.buf.clone(),
             offset: self.offset,
         }
     }
-}
 
-impl<CIPH: BlockCipherEncrypt + Clone> Prf<CIPH> {
-    fn new(ciph: &CIPH) -> Self {
-        let ciph = ciph.clone();
+    fn new(ciph: &'key CIPH) -> Self {
         Prf {
             state: cbc::Encryptor::inner_iv_init(ciph, &Array::from_fn(|_| 0)),
             buf: [Block::<CIPH>::from_fn(|_| 0)],
@@ -182,12 +198,38 @@ impl<CIPH: BlockCipherEncrypt + Clone> Prf<CIPH> {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    fn update(&mut self, data: &[u8]) {
+        self.update_bytes::<false>(data);
+    }
+
+    fn update_zeros(&mut self, mut len: usize) {
+        const ZEROS: [u8; 16] = [0; 16];
+        while len >= ZEROS.len() {
+            self.update(&ZEROS);
+            len -= ZEROS.len();
+        }
+        self.update(&ZEROS[..len]);
+    }
+
+    fn update_bytes<const REVERSE: bool>(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             let to_read = cmp::min(self.buf[0].len() - self.offset, data.len());
-            self.buf[0][self.offset..self.offset + to_read].copy_from_slice(&data[..to_read]);
+            let dst = &mut self.buf[0][self.offset..self.offset + to_read];
+            if REVERSE {
+                let (rest, chunk) = data.split_at(data.len() - to_read);
+                if let Ok(block) = <[u8; 16]>::try_from(chunk) {
+                    dst.copy_from_slice(&u128::from_le_bytes(block).to_be_bytes());
+                } else {
+                    for (dst, src) in dst.iter_mut().zip(chunk.iter().rev()) {
+                        *dst = *src;
+                    }
+                }
+                data = rest;
+            } else {
+                dst.copy_from_slice(&data[..to_read]);
+                data = &data[to_read..];
+            }
             self.offset += to_read;
-            data = &data[to_read..];
 
             if self.offset == self.buf[0].len() {
                 self.state.encrypt_blocks(&mut self.buf);
@@ -205,6 +247,10 @@ impl<CIPH: BlockCipherEncrypt + Clone> Prf<CIPH> {
     }
 }
 
+fn round_output_len(b: usize) -> usize {
+    4 * b.div_ceil(4) + 4
+}
+
 fn generate_s<'a, CIPH: BlockCipherEncrypt>(
     ciph: &'a CIPH,
     r: &'a Block<CIPH>,
@@ -212,15 +258,21 @@ fn generate_s<'a, CIPH: BlockCipherEncrypt>(
 ) -> impl Iterator<Item = u8> + 'a {
     r.clone()
         .into_iter()
-        .chain((1..((d + 15) / 16) as u128).flat_map(move |j| {
-            let mut block = r.clone();
-            for (b, j) in block.iter_mut().zip(j.to_be_bytes().iter()) {
-                *b ^= j;
-            }
-            ciph.encrypt_block(&mut block);
-            block.into_iter()
-        }))
+        .chain((1..d.div_ceil(16)).flat_map(move |j| round_block(ciph, r, j).into_iter()))
         .take(d)
+}
+
+fn round_block<CIPH: BlockCipherEncrypt>(
+    ciph: &CIPH,
+    r: &Block<CIPH>,
+    index: usize,
+) -> Block<CIPH> {
+    let mut block = r.clone();
+    for (byte, counter) in block.iter_mut().zip((index as u128).to_be_bytes()) {
+        *byte ^= counter;
+    }
+    ciph.encrypt_block(&mut block);
+    block
 }
 
 /// A struct for performing FF1 encryption and decryption operations.
@@ -246,78 +298,26 @@ impl<CIPH: BlockCipherEncrypt + Clone> FF1<CIPH> {
     /// Encrypts the given numeral string.
     ///
     /// Returns an error if the numeral string is not in the required radix.
-    #[allow(clippy::many_single_char_names)]
     pub fn encrypt<NS: NumeralString>(
         &self,
         tweak: &[u8],
         x: &NS,
     ) -> Result<NS, NumeralStringError> {
-        if !x.is_valid(self.radix.to_u32()) {
-            return Err(NumeralStringError::InvalidForRadix(self.radix.to_u32()));
-        }
-        self.radix.check_ns_length(x.numeral_count())?;
-
-        let n = x.numeral_count();
-        let t = tweak.len();
-
-        // 1. Let u = floor(n / 2); v = n - u
-        // 2. Let A = X[1..u]; B = X[u + 1..n].
-        let (mut x_a, mut x_b) = x.split();
-        let u = x_a.numeral_count();
-        let v = x_b.numeral_count();
-
-        // 3. Let b = ceil(ceil(v * log2(radix)) / 8).
-        let b = self.radix.calculate_b(v);
-
-        // 4. Let d = 4 * ceil(b / 4) + 4.
-        let d = 4 * ((b + 3) / 4) + 4;
-
-        // 5. Let P = [1, 2, 1] || [radix] || [10] || [u mod 256] || [n] || [t].
-        let mut p = [1, 2, 1, 0, 0, 0, 10, u as u8, 0, 0, 0, 0, 0, 0, 0, 0];
-        p[3..6].copy_from_slice(&self.radix.to_u32().to_be_bytes()[1..]);
-        p[8..12].copy_from_slice(&(n as u32).to_be_bytes());
-        p[12..16].copy_from_slice(&(t as u32).to_be_bytes());
-
-        //  6i. Let Q = T || [0]^((-t-b-1) mod 16) || [i] || [NUM(B, radix)].
-        // 6ii. Let R = PRF(P || Q).
-        let mut prf = Prf::new(&self.ciph);
-        prf.update(&p);
-        prf.update(tweak);
-        for _ in 0..((((-(t as i32) - (b as i32) - 1) % 16) + 16) % 16) {
-            prf.update(&[0]);
-        }
-        for i in 0..10 {
-            let mut prf = prf.fork(&self.ciph);
-            prf.update(&[i]);
-            prf.update(x_b.to_be_bytes(self.radix.to_u32(), b).as_ref());
-            let r = prf.output();
-
-            // 6iii. Let S be the first d bytes of R.
-            let s = generate_s(&self.ciph, r, d);
-
-            // 6iv. Let y = NUM(S).
-            // 6v. If i is even, let m = u; else, let m = v.
-            // 6vi. Let c = (NUM(A, radix) + y) mod radix^m.
-            // 6vii. Let C = STR(c, radix).
-            let m = if i % 2 == 0 { u } else { v };
-            let x_c = x_a.add_mod_exp(s, self.radix.to_u32(), m);
-
-            // 6viii. Let A = B.
-            x_a = x_b;
-
-            // 6ix. Let B = C.
-            x_b = x_c;
-        }
-
-        // 7. Return A || B.
-        Ok(NS::concat(x_a, x_b))
+        self.transform::<_, false>(tweak, x)
     }
 
     /// Decrypts the given numeral string.
     ///
     /// Returns an error if the numeral string is not in the required radix.
-    #[allow(clippy::many_single_char_names)]
     pub fn decrypt<NS: NumeralString>(
+        &self,
+        tweak: &[u8],
+        x: &NS,
+    ) -> Result<NS, NumeralStringError> {
+        self.transform::<_, true>(tweak, x)
+    }
+
+    fn transform<NS: NumeralString, const DECRYPT: bool>(
         &self,
         tweak: &[u8],
         x: &NS,
@@ -325,63 +325,93 @@ impl<CIPH: BlockCipherEncrypt + Clone> FF1<CIPH> {
         if !x.is_valid(self.radix.to_u32()) {
             return Err(NumeralStringError::InvalidForRadix(self.radix.to_u32()));
         }
-        self.radix.check_ns_length(x.numeral_count())?;
+        let length = x.numeral_count();
+        self.radix.check_ns_length(length)?;
+        Ok(x.transform_for_ff1(private::Transform::<_, DECRYPT> {
+            cipher: &self.ciph,
+            radix: &self.radix,
+            tweak,
+            length,
+        }))
+    }
+}
 
-        let n = x.numeral_count();
-        let t = tweak.len();
+struct Round<'a, 'key, CIPH: BlockCipherEncrypt> {
+    prf: &'a mut Prf<'key, CIPH>,
+    width: usize,
+    operand_len: usize,
+    half_len: usize,
+}
 
-        // 1. Let u = floor(n / 2); v = n - u
-        // 2. Let A = X[1..u]; B = X[u + 1..n].
-        let (mut x_a, mut x_b) = x.split();
-        let u = x_a.numeral_count();
-        let v = x_b.numeral_count();
+impl<'key, CIPH: BlockCipherEncrypt, const DECRYPT: bool> private::Transform<'key, CIPH, DECRYPT> {
+    fn run_owned<NS: NumeralString>(&self, x: &NS) -> NS {
+        let (a, b) = x.split();
+        let lengths = [a.numeral_count(), b.numeral_count()];
+        let radix = self.radix.to_u32();
+        let (a, b) = self.run(a, b, lengths, |a, b, round| {
+            round.prf.update(b.to_be_bytes(radix, round.width).as_ref());
+            let s = generate_s(self.cipher, round.prf.output(), round.operand_len);
+            if DECRYPT {
+                a.sub_mod_exp(s, radix, round.half_len)
+            } else {
+                a.add_mod_exp(s, radix, round.half_len)
+            }
+        });
+        NS::concat(a, b)
+    }
+
+    fn run<T>(
+        &self,
+        mut a: T,
+        mut b: T,
+        half_lengths: [usize; 2],
+        mut step: impl FnMut(T, &T, Round<'_, 'key, CIPH>) -> T,
+    ) -> (T, T) {
+        let [u, v] = half_lengths;
 
         // 3. Let b = ceil(ceil(v * log2(radix)) / 8).
-        let b = self.radix.calculate_b(v);
+        let width = self.radix.calculate_b(v);
 
         // 4. Let d = 4 * ceil(b / 4) + 4.
-        let d = 4 * ((b + 3) / 4) + 4;
+        let operand_len = round_output_len(width);
 
         // 5. Let P = [1, 2, 1] || [radix] || [10] || [u mod 256] || [n] || [t].
         let mut p = [1, 2, 1, 0, 0, 0, 10, u as u8, 0, 0, 0, 0, 0, 0, 0, 0];
         p[3..6].copy_from_slice(&self.radix.to_u32().to_be_bytes()[1..]);
-        p[8..12].copy_from_slice(&(n as u32).to_be_bytes());
-        p[12..16].copy_from_slice(&(t as u32).to_be_bytes());
+        p[8..12].copy_from_slice(&(self.length as u32).to_be_bytes());
+        p[12..16].copy_from_slice(&(self.tweak.len() as u32).to_be_bytes());
 
-        //  6i. Let Q = T || [0]^((-t-b-1) mod 16) || [i] || [NUM(A, radix)].
-        // 6ii. Let R = PRF(P || Q).
-        let mut prf = Prf::new(&self.ciph);
-        prf.update(&p);
-        prf.update(tweak);
-        for _ in 0..((((-(t as i32) - (b as i32) - 1) % 16) + 16) % 16) {
-            prf.update(&[0]);
+        // The PRF prefix is shared by all ten rounds.
+        let mut prefix = Prf::new(self.cipher);
+        prefix.update(&p);
+        prefix.update(self.tweak);
+        prefix.update_zeros(15 - self.tweak.len().wrapping_add(width) % 16);
+
+        // Decryption reverses the round order and uses the opposite half as input.
+        if DECRYPT {
+            core::mem::swap(&mut a, &mut b);
         }
-        for i in 0..10 {
-            let i = 9 - i;
-            let mut prf = prf.fork(&self.ciph);
+        for i in 0..10u8 {
+            let i = if DECRYPT { 9 - i } else { i };
+            let mut prf = prefix.fork(self.cipher);
             prf.update(&[i]);
-            prf.update(x_a.to_be_bytes(self.radix.to_u32(), b).as_ref());
-            let r = prf.output();
-
-            // 6iii. Let S be the first d bytes of R.
-            let s = generate_s(&self.ciph, r, d);
-
-            // 6iv. Let y = NUM(S).
-            // 6v. If i is even, let m = u; else, let m = v.
-            // 6vi. Let c = (NUM(B, radix) - y) mod radix^m.
-            // 6vii. Let C = STR(c, radix).
-            let m = if i % 2 == 0 { u } else { v };
-            let x_c = x_b.sub_mod_exp(s, self.radix.to_u32(), m);
-
-            // 6viii. Let B = A.
-            x_b = x_a;
-
-            // 6ix. Let A = C.
-            x_a = x_c;
+            let c = step(
+                a,
+                &b,
+                Round {
+                    prf: &mut prf,
+                    width,
+                    operand_len,
+                    half_len: half_lengths[usize::from(i % 2)],
+                },
+            );
+            a = b;
+            b = c;
         }
-
-        // 7. Return A || B.
-        Ok(NS::concat(x_a, x_b))
+        if DECRYPT {
+            core::mem::swap(&mut a, &mut b);
+        }
+        (a, b)
     }
 }
 

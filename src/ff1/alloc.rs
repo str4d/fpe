@@ -4,10 +4,13 @@ use core::iter;
 
 use alloc::{vec, vec::Vec};
 
+use cipher::BlockCipherEncrypt;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{Pow, ToPrimitive, identities::Zero};
 
-use super::{NumeralString, Operations};
+use super::{NumeralString, Operations, private::Transform, round_block, round_output_len};
+
+const INLINE_OPERAND_BYTES: usize = 32;
 
 /// Extension trait adding FF1-relevant methods to `BigUint`.
 trait Numeral {
@@ -211,6 +214,64 @@ impl NumeralString for BinaryNumeralString {
         self.bit_len()
     }
 
+    fn transform_for_ff1<CIPH: BlockCipherEncrypt, const DECRYPT: bool>(
+        &self,
+        rounds: Transform<'_, CIPH, DECRYPT>,
+    ) -> Self {
+        if CIPH::block_size() != 16 {
+            return rounds.run_owned(self);
+        }
+
+        let num_bits = self.num_bits;
+        let u = num_bits / 2;
+        let v = num_bits - u;
+        let a_len = u.div_ceil(8);
+        let b_len = v.div_ceil(8);
+        let operand_len = round_output_len(b_len);
+        let mut inline = [0; INLINE_OPERAND_BYTES];
+        let extra = if operand_len > inline.len() {
+            operand_len
+        } else {
+            0
+        };
+
+        // The two halves and large round operands share the allocation returned as the result.
+        let mut data = Vec::with_capacity(a_len + b_len + extra);
+        BinaryOps::extend_substring(&mut data, &self.data, 0, u);
+        BinaryOps::extend_substring(&mut data, &self.data, u, num_bits);
+        data.resize(a_len + b_len + extra, 0);
+        let (halves, extra) = data.split_at_mut(a_len + b_len);
+        let (a, b) = halves.split_at_mut(a_len);
+        let operand = if extra.is_empty() {
+            &mut inline[..operand_len]
+        } else {
+            extra
+        };
+
+        rounds.run(a, b, [u, v], |a, b, round| {
+            round.prf.update_zeros(round.width - b.len());
+            round.prf.update_bytes::<true>(b);
+            let r = round.prf.output();
+            let operand = if operand.len() <= 16 {
+                &r[..operand.len()]
+            } else {
+                let (first, rest) = operand.split_at_mut(16);
+                first.copy_from_slice(r);
+                for (index, dst) in rest.chunks_mut(16).enumerate() {
+                    let block = round_block(rounds.cipher, r, index + 1);
+                    dst.copy_from_slice(&block[..dst.len()]);
+                }
+                &*operand
+            };
+            BinaryOps::add_sub_bytes::<DECRYPT>(a, operand);
+            BinaryOps::mask_tail(a, round.half_len);
+            a
+        });
+        // After ten rounds the halves are back in their original slots.
+        Self::join_halves(&mut data, u, num_bits);
+        Self { data, num_bits }
+    }
+
     fn split(&self) -> (Self::Ops, Self::Ops) {
         let u = self.num_bits / 2;
         (
@@ -295,19 +356,11 @@ impl Operations for BinaryOps {
     }
 
     fn add_mod_exp(self, other: impl Iterator<Item = u8>, radix: u32, m: usize) -> Self {
-        assert_eq!(self.num_bits, m);
-        assert_eq!(radix, 2);
-        let value = BigUint::from_bytes_le(&self.data);
-        let other = BigUint::from_bytes(other);
-        self.str_radix(value.add_mod_exp(other, radix, m))
+        self.add_sub::<false>(other, radix, m)
     }
 
     fn sub_mod_exp(self, other: impl Iterator<Item = u8>, radix: u32, m: usize) -> Self {
-        assert_eq!(self.num_bits, m);
-        assert_eq!(radix, 2);
-        let value = BigUint::from_bytes_le(&self.data);
-        let other = BigUint::from_bytes(other);
-        self.str_radix(value.sub_mod_exp(other, radix, m))
+        self.add_sub::<true>(other, radix, m)
     }
 }
 
@@ -353,15 +406,78 @@ impl BinaryOps {
         }
     }
 
-    fn str_radix(mut self, value: BigUint) -> Self {
-        if value.is_zero() {
-            self.data.fill(0);
-        } else {
-            let bytes = value.to_bytes_le();
-            self.data[..bytes.len()].copy_from_slice(&bytes);
-            self.data[bytes.len()..].fill(0);
+    fn add_sub<const SUBTRACT: bool>(
+        mut self,
+        other: impl Iterator<Item = u8>,
+        radix: u32,
+        m: usize,
+    ) -> Self {
+        assert_eq!(radix, 2);
+        assert_eq!(self.num_bits, m);
+
+        // The operand arrives most significant byte first. Buffer short operands on the stack
+        // so the arithmetic can run from the least significant byte in place.
+        let mut inline = [0; INLINE_OPERAND_BYTES];
+        let mut other = other.fuse();
+        let mut len = 0;
+        for (dst, src) in inline.iter_mut().zip(other.by_ref()) {
+            *dst = src;
+            len += 1;
         }
+        if let Some(next) = other.next() {
+            // Reuse capacity when operating on an owned half.
+            let data_len = self.data.len();
+            let remaining = other.size_hint().1.unwrap_or(0).min(data_len);
+            self.data.reserve(inline.len() + 1 + remaining);
+            self.data.extend_from_slice(&inline);
+            self.data.push(next);
+            self.data.extend(other);
+            let (data, operand) = self.data.split_at_mut(data_len);
+            Self::add_sub_bytes::<SUBTRACT>(data, operand);
+            self.data.truncate(data_len);
+        } else {
+            Self::add_sub_bytes::<SUBTRACT>(&mut self.data, &inline[..len]);
+        }
+
+        Self::mask_tail(&mut self.data, m);
         self
+    }
+
+    fn mask_tail(data: &mut [u8], m: usize) {
+        // Discarding bits above m gives the result modulo 2^m, including after a borrow.
+        let tail = m % 8;
+        if tail != 0 {
+            data[m / 8] &= u8::MAX >> (8 - tail);
+        }
+    }
+
+    fn add_sub_bytes<const SUBTRACT: bool>(data: &mut [u8], operand: &[u8]) {
+        let word_bytes = data.len().min(operand.len()) / 8 * 8;
+        let (words, tail) = data.split_at_mut(word_bytes);
+        let (high, low) = operand.split_at(operand.len() - word_bytes);
+        let mut carry = 0u16;
+        for (dst, src) in words.chunks_exact_mut(8).zip(low.rchunks_exact(8)) {
+            let lhs = u128::from(u64::from_le_bytes(dst.try_into().unwrap()));
+            let rhs = u128::from(u64::from_be_bytes(src.try_into().unwrap())) + u128::from(carry);
+            let value = if SUBTRACT {
+                lhs.wrapping_sub(rhs)
+            } else {
+                lhs + rhs
+            };
+            dst.copy_from_slice(&(value as u64).to_le_bytes());
+            carry = ((value >> 64) & 1) as u16;
+        }
+        let rhs = high.iter().rev().copied().chain(iter::repeat(0));
+        for (dst, src) in tail.iter_mut().zip(rhs) {
+            let rhs = u16::from(src) + carry;
+            let value = if SUBTRACT {
+                u16::from(*dst).wrapping_sub(rhs)
+            } else {
+                u16::from(*dst) + rhs
+            };
+            *dst = value as u8;
+            carry = (value >> 8) & 1;
+        }
     }
 }
 
@@ -369,7 +485,7 @@ impl BinaryOps {
 mod tests {
     use aes::{Aes128, Aes192, Aes256};
 
-    use super::{BinaryNumeralString, BinaryOps, FlexibleNumeralString};
+    use super::{BigUint, BinaryNumeralString, BinaryOps, FlexibleNumeralString, Numeral};
     use crate::ff1::{
         FF1, NumeralString, NumeralStringError, Operations,
         test_vectors::{self, AesType},
@@ -586,6 +702,30 @@ mod tests {
             let decoded = ff.decrypt(b"tweak", &ct).unwrap();
             assert_eq!(decoded.bit_len(), n);
             assert_eq!(decoded.to_bytes_le(), pt.to_bytes_le());
+        }
+    }
+
+    #[test]
+    fn binary_round_arithmetic_matches_biguint() {
+        let packed = [0x93; 65];
+        let operand = [0xa7; 80];
+        for width in [1_usize, 7, 8, 9, 255, 256, 257, 513] {
+            for len in [0, 1, 7, 32, 33, 64, 80] {
+                let ops = || BinaryOps::from_substring(&packed, 0, width);
+                let x = || BigUint::from_bytes_le(&ops().data);
+                let y = || BigUint::from_bytes_be(&operand[..len]);
+                let bytes = || operand[..len].iter().copied();
+                let sum = ops().add_mod_exp(bytes(), 2, width);
+                let difference = ops().sub_mod_exp(bytes(), 2, width);
+                assert_eq!(
+                    BigUint::from_bytes_le(&sum.data),
+                    x().add_mod_exp(y(), 2, width)
+                );
+                assert_eq!(
+                    BigUint::from_bytes_le(&difference.data),
+                    x().sub_mod_exp(y(), 2, width)
+                );
+            }
         }
     }
 
