@@ -151,19 +151,51 @@ impl FlexibleNumeralString {
 
 /// A numeral string with radix 2.
 #[cfg_attr(test, derive(Debug))]
-pub struct BinaryNumeralString(Vec<u8>);
+pub struct BinaryNumeralString {
+    data: Vec<u8>,
+    num_bits: usize,
+}
 
 impl BinaryNumeralString {
     /// Creates a BinaryNumeralString from a byte slice, with each byte
     /// interpreted in little-endian bit order.
+    ///
+    /// Panics if its length in bits exceeds `usize::MAX`.
     pub fn from_bytes_le(s: &[u8]) -> Self {
-        BinaryNumeralString(s.to_vec())
+        let num_bits = s.len().checked_mul(8).expect("bit length overflow");
+        Self {
+            data: s.to_vec(),
+            num_bits,
+        }
+    }
+
+    /// Creates a numeral string from exactly `num_bits` packed bits in little-endian bit order.
+    ///
+    /// Returns `None` unless `s` has exactly `num_bits.div_ceil(8)` bytes. Unused high bits
+    /// in the final byte are ignored.
+    pub fn from_bits_le(s: &[u8], num_bits: usize) -> Option<Self> {
+        if s.len() != num_bits.div_ceil(8) {
+            return None;
+        }
+
+        let mut data = s.to_vec();
+        let tail = num_bits % 8;
+        if tail != 0 {
+            data[s.len() - 1] &= u8::MAX >> (8 - tail);
+        }
+        Some(Self { data, num_bits })
+    }
+
+    /// Returns the number of bits in the numeral string.
+    pub fn bit_len(&self) -> usize {
+        self.num_bits
     }
 
     /// Returns a Vec, with each byte written from the BinaryNumeralString
-    /// in little-endian bit order.
+    /// in little-endian bit order. Unused high bits in the final byte are zero.
+    /// Use [`Self::bit_len`] to retain the exact length alongside the bytes.
     pub fn to_bytes_le(&self) -> Vec<u8> {
-        self.0.to_vec()
+        self.data.to_vec()
     }
 }
 
@@ -176,171 +208,71 @@ impl NumeralString for BinaryNumeralString {
     }
 
     fn numeral_count(&self) -> usize {
-        self.0.len() * 8
+        self.bit_len()
     }
 
     fn split(&self) -> (Self::Ops, Self::Ops) {
-        let n = self.numeral_count();
-        let u = n / 2;
-        let v = n - u;
-        let a_end = (u + 7) / 8;
-        let b_start = u / 8;
-
-        // FF1 processes the two halves of a numeral string as big-endian integers in the
-        // given radix, via the `NUM_radix()` operation. We are operating on binary data
-        // with a radix of 2, which means the "bit string" is interpreted as big endian.
-        //
-        // However, `BinaryNumeralString::from_bytes_le` uses little-endian bit order when
-        // parsing a byte encoding into a bit string (which indeed it should, otherwise
-        // the byte encoding would be mixed-endian which no one should have to suffer).
-        //
-        // The strategy taken in `FlexibleNumeralString` (which `BinaryNumeralString`
-        // previously also used) is to parse the little-endian byte string into (what is
-        // effectively) a `Vec<bool>`, and then read that as a big-endian bit pattern to
-        // compute the corresponding `BigUint` arithmetic value. For binary data that is
-        // a multiple of 8 bits in length we can do better, but we need to take care about
-        // how the data is parsed at each step.
-        //
-        // Say the input was 5 bytes (for the sake of illustration, so we can show both
-        // multiple bytes and how half-bytes / "nibbles" are handled). Let's draw out the
-        // bytes, annotated with the least and most significant bytes (LSB, MSB) and bits
-        // (lsb, msb), and the numeral string indices for each bit:
-        //
-        // LSB                                       MSB
-        //  | 0..7 | 8..15 | 16..23 | 24..31 | 32..39 |
-        // lsb    msb
-        //
-        // We need to split this into two pieces that have the same numeral string indices
-        // but *opposite* endianness interpretation of the numerals (lsn, msn):
-        //
-        //    msn      lsn
-        // a = |  0..19 |
-        // b = | 20..39 |
-        //
-        // We also want to store the bits so we can parse with `BigUint::from_bytes_le`
-        // (which avoids an unnecessary allocation per FF1 round). This means that we need
-        // the bits to be arranged within the sub-string bytes as follows:
-        //
-        // LSB                                 MSB
-        //  | 19..12 | 11...4 |  3...0 / [0; 4] |
-        //  | 39..32 | 31..24 | 23..20 / [0; 4] |
-        // lsb      msb
-        //
-        // If instead we were using a radix of 2^8 = 256, then we would be operating on a
-        // "byte string" and the bit ordering of each byte would not matter. Alas.
-        let a_subslice = self.0[..a_end].iter();
-        let b_subslice = self.0[b_start..].iter();
-
-        let (a, b) = if u % 8 == 0 {
-            // Simple case: no shifting necessary, just splitting and reversing.
-            assert_eq!(a_end, b_start);
-
-            (
-                a_subslice.map(|b| b.reverse_bits()).rev().collect(),
-                b_subslice.map(|b| b.reverse_bits()).rev().collect(),
-            )
-        } else {
-            let mut a_processed = a_subslice
-                .scan(0, |carried: &mut u8, next: &u8| {
-                    // We need to shift `a` "forward" by 4 bits. This will cause the
-                    // top nibble to be dropped, which is fine because the subslices
-                    // we created from `self.0` overlapped by 1 byte.
-                    //
-                    // MSB  next       carried
-                    //  | ... /  N  |  C  / ... |
-                    //        |  N  /  C  | ...
-                    let shifted = (next << 4) | (*carried >> 4);
-                    *carried = *next;
-                    Some(shifted.reverse_bits())
-                })
-                .collect::<Vec<_>>();
-
-            // Because we call `Iterator::scan` on `a` (which erases knowledge about the
-            // iterator's length, as filtering can occur) before reversing it, we can't
-            // use `Iterator::rev` (which only works on known-length iterators). Since we
-            // know we have prepared the bits correctly within each byte, we perform the
-            // byte reversal inside the `Vec` instead.
-            a_processed.reverse();
-
-            (
-                a_processed,
-                b_subslice
-                    .map(|b| b.reverse_bits())
-                    // Clear (what will become) the most significant nibble.
-                    .enumerate()
-                    .map(|(i, b)| if i == 0 { b & 0x0f } else { b })
-                    .rev()
-                    .collect(),
-            )
-        };
-
-        (BinaryOps::new(a, u), BinaryOps::new(b, v))
+        let u = self.num_bits / 2;
+        (
+            BinaryOps::from_substring(&self.data, 0, u),
+            BinaryOps::from_substring(&self.data, u, self.num_bits),
+        )
     }
 
     fn concat(a: Self::Ops, b: Self::Ops) -> Self {
-        // If you're reading this, you've either already scrolled passed the comment in
-        // `Self::split` that explains what we are doing here, or you followed a direct
-        // link to this GitHub line. In either case, scroll up if you're confused by what
-        // we are doing in this method.
-        BinaryNumeralString(if a.num_bits % 8 == 0 {
-            // Simple case: no shifting necessary, just reversing and joining.
-            b.data
-                .into_iter()
-                .chain(a.data)
-                .map(|b| b.reverse_bits())
-                .rev()
-                .collect()
+        let num_bits = a
+            .num_bits
+            .checked_add(b.num_bits)
+            .expect("bit length overflow");
+        let mut data = a.data;
+        data.reserve_exact(b.data.len());
+        data.extend(b.data);
+        Self::join_halves(&mut data, a.num_bits, num_bits);
+        Self { data, num_bits }
+    }
+}
+
+impl BinaryNumeralString {
+    fn join_halves(data: &mut Vec<u8>, left_bits: usize, num_bits: usize) {
+        let right_bits = num_bits - left_bits;
+        let left_len = left_bits.div_ceil(8);
+        let len = left_len + right_bits.div_ceil(8);
+        let (left, right) = data[..len].split_at_mut(left_len);
+        Self::reverse_half(left, left_bits);
+        Self::reverse_half(right, right_bits);
+        let offset = left_bits % 8;
+        if offset != 0 {
+            let mut carry = data[left_len - 1];
+            for i in left_len..len {
+                let byte = data[i];
+                data[i - 1] = carry | (byte << offset);
+                carry = byte >> (8 - offset);
+            }
+            data[len - 1] = carry;
+        }
+        data.truncate(num_bits.div_ceil(8));
+    }
+
+    fn reverse_half(data: &mut [u8], num_bits: usize) {
+        data.reverse();
+        let padding = (8 - num_bits % 8) % 8;
+        if padding == 0 {
+            data.iter_mut().for_each(|byte| *byte = byte.reverse_bits());
         } else {
-            // We need to shift `a` "backward" by 4 bits. We do this by shifting it
-            // "forward" by 4 bits before reversing the bytes.
-
-            // Save the least significant nibble of `a`, which slots into the empty nibble
-            // in what is currently the MSB of `b`, and will become the join interface.
-            let a_last = (a.data[0] & 0x0f) << 4;
-
-            let a_processed = a
-                .data
-                .into_iter()
-                .scan(0, |carried: &mut u8, next: u8| {
-                    // MSB  next       carried
-                    //  | ... /  N  | ... /  C  |
-                    //        |  N  /  C  | ...
-                    let shifted = (next << 4) | *carried;
-                    *carried = next >> 4;
-                    Some(shifted.reverse_bits())
-                })
-                // Skip the first byte, containing the nibble we saved above.
-                .skip(1);
-
-            let b_processed = b
-                .data
-                .into_iter()
-                // Double-reverse to make the enumeration simpler.
-                .rev()
-                .enumerate()
-                .rev()
-                // Slot the saved nibble from `a` into the space in `b`.
-                .map(|(i, b)| if i == 0 { a_last | b } else { b })
-                .map(|b| b.reverse_bits());
-
-            // Because we call `Iterator::scan` on `a` (which erases knowledge about the
-            // iterator's length, as filtering can occur) before reversing it, we can't
-            // use `Iterator::rev` (which only works on known-length iterators). Since we
-            // know their concatenation is an integer number of bytes, we perform the
-            // byte reversal inside the `Vec` instead.
-            let mut tmp = b_processed.chain(a_processed).collect::<Vec<_>>();
-            tmp.reverse();
-            tmp
-        })
+            let mut carry = 0;
+            for byte in data.iter_mut().rev() {
+                let bits = byte.reverse_bits();
+                *byte = (bits >> padding) | carry;
+                carry = bits << (8 - padding);
+            }
+        }
     }
 }
 
 pub struct BinaryOps {
     /// The numeral string sub-section.
     ///
-    /// Each byte is bit-big-endian relative to the bit string, so that the individual
-    /// bytes have the correct value, but the bytes are stored in little-endian order to
-    /// make loading into `BigUint` more efficient.
+    /// Packed numeric value in little-endian byte order, least significant byte first.
     data: Vec<u8>,
     num_bits: usize,
 }
@@ -353,41 +285,82 @@ impl Operations for BinaryOps {
     }
 
     fn to_be_bytes(&self, radix: u32, b: usize) -> Self::Bytes {
-        self.num_radix(radix).to_bytes(b)
+        assert_eq!(radix, 2);
+        let (data, excess) = self.data.split_at(self.data.len().min(b));
+        assert!(excess.iter().all(|&byte| byte == 0));
+        let mut bytes = Vec::with_capacity(b);
+        bytes.resize(b - data.len(), 0);
+        bytes.extend(data.iter().rev().copied());
+        bytes
     }
 
     fn add_mod_exp(self, other: impl Iterator<Item = u8>, radix: u32, m: usize) -> Self {
         assert_eq!(self.num_bits, m);
+        assert_eq!(radix, 2);
+        let value = BigUint::from_bytes_le(&self.data);
         let other = BigUint::from_bytes(other);
-        let c = self.num_radix(radix).add_mod_exp(other, radix, m);
-        self.str_radix(c)
+        self.str_radix(value.add_mod_exp(other, radix, m))
     }
 
     fn sub_mod_exp(self, other: impl Iterator<Item = u8>, radix: u32, m: usize) -> Self {
         assert_eq!(self.num_bits, m);
+        assert_eq!(radix, 2);
+        let value = BigUint::from_bytes_le(&self.data);
         let other = BigUint::from_bytes(other);
-        let c = self.num_radix(radix).sub_mod_exp(other, radix, m);
-        self.str_radix(c)
+        self.str_radix(value.sub_mod_exp(other, radix, m))
     }
 }
 
 impl BinaryOps {
-    fn new(data: Vec<u8>, num_bits: usize) -> Self {
-        assert_eq!(data.len(), (num_bits + 7) / 8);
-        BinaryOps { data, num_bits }
+    fn from_substring(data: &[u8], start: usize, end: usize) -> Self {
+        let num_bits = end - start;
+        let mut bytes = Vec::with_capacity(num_bits.div_ceil(8));
+        Self::extend_substring(&mut bytes, data, start, end);
+        Self {
+            data: bytes,
+            num_bits,
+        }
     }
 
-    fn num_radix(&self, radix: u32) -> BigUint {
-        // Check that radix == 2
-        assert_eq!(radix, 2);
-        BigUint::from_bytes_le(&self.data)
+    fn extend_substring(bytes: &mut Vec<u8>, data: &[u8], start: usize, end: usize) {
+        let num_bits = end - start;
+        // Read from the least significant numerals at the end of the substring.
+        let last = end / 8;
+        let first = last - num_bits / 8;
+        let offset = end % 8;
+        if offset == 0 {
+            bytes.extend(
+                data[first..last]
+                    .iter()
+                    .rev()
+                    .map(|byte| byte.reverse_bits()),
+            );
+        } else {
+            bytes.extend(
+                data[first..=last]
+                    .windows(2)
+                    .rev()
+                    .map(|pair| ((pair[0] >> offset) | (pair[1] << (8 - offset))).reverse_bits()),
+            );
+        }
+        let tail = num_bits % 8;
+        if tail != 0 {
+            let index = start / 8;
+            let window =
+                u16::from_le_bytes([data[index], data.get(index + 1).copied().unwrap_or(0)]);
+            let byte = (window >> (start % 8)) as u8;
+            bytes.push(byte.reverse_bits() >> (8 - tail));
+        }
     }
 
-    /// Replace `self` with `STR(x, 2)`.
-    fn str_radix(mut self, x: BigUint) -> Self {
-        let data = x.to_bytes_le();
-        self.data[..data.len()].copy_from_slice(&data);
-        self.data[data.len()..].fill(0);
+    fn str_radix(mut self, value: BigUint) -> Self {
+        if value.is_zero() {
+            self.data.fill(0);
+        } else {
+            let bytes = value.to_bytes_le();
+            self.data[..bytes.len()].copy_from_slice(&bytes);
+            self.data[bytes.len()..].fill(0);
+        }
         self
     }
 }
@@ -396,9 +369,9 @@ impl BinaryOps {
 mod tests {
     use aes::{Aes128, Aes192, Aes256};
 
-    use super::{BinaryNumeralString, FlexibleNumeralString};
+    use super::{BinaryNumeralString, BinaryOps, FlexibleNumeralString};
     use crate::ff1::{
-        FF1, NumeralString, NumeralStringError,
+        FF1, NumeralString, NumeralStringError, Operations,
         test_vectors::{self, AesType},
     };
 
@@ -438,6 +411,17 @@ mod tests {
             NumeralStringError::TooShort {
                 ns_len: 16,
                 min_len: 20,
+            },
+        );
+        assert_eq!(
+            ff.encrypt(
+                &[],
+                &BinaryNumeralString::from_bits_le(&[0; 3], 19).unwrap()
+            )
+            .unwrap_err(),
+            NumeralStringError::TooShort {
+                ns_len: 19,
+                min_len: 20
             },
         );
         assert!(
@@ -556,6 +540,75 @@ mod tests {
     }
 
     #[test]
+    fn binary_packed_bit_lengths() {
+        assert!(BinaryNumeralString::from_bits_le(&[0], 9).is_none());
+        assert!(BinaryNumeralString::from_bits_le(&[0; 2], 8).is_none());
+
+        let bytes = [0x9d, 0xee, 0xc3, 0xfa];
+        for n in 0_usize..=32 {
+            let pt = BinaryNumeralString::from_bits_le(&bytes[..n.div_ceil(8)], n).unwrap();
+            let mask = ((1_u64 << n) - 1) as u32;
+            let expected = (u32::from_le_bytes(bytes) & mask).to_le_bytes();
+            assert_eq!(pt.to_bytes_le(), expected[..n.div_ceil(8)]);
+            let (a, b) = pt.split();
+            assert_eq!(a.num_bits, n / 2);
+            assert_eq!(b.num_bits, n - n / 2);
+            let joined = BinaryNumeralString::concat(a, b);
+            assert_eq!(joined.bit_len(), n);
+            assert_eq!(joined.to_bytes_le(), pt.to_bytes_le());
+        }
+
+        let ops = BinaryOps {
+            data: vec![0x42, 0],
+            num_bits: 10,
+        };
+        assert_eq!(ops.to_be_bytes(2, 1), [0x42]);
+        assert_eq!(ops.to_be_bytes(2, 3), [0, 0, 0x42]);
+    }
+
+    #[test]
+    fn binary_partial_bytes_match_flexible_ff1() {
+        let ff = FF1::<Aes128>::new(&[0x42; 16], 2).unwrap();
+        let bytes = [0x9d, 0xee, 0xc3, 0xfa, 0x17].repeat(21);
+        for n in (20_usize..=35).chain(440..=455).chain(799..=801) {
+            let pt = BinaryNumeralString::from_bits_le(&bytes[..n.div_ceil(8)], n).unwrap();
+            let digits = (0..n).map(|i| u16::from((bytes[i / 8] >> (i % 8)) & 1));
+            let flexible = FlexibleNumeralString::from(digits.collect::<Vec<_>>());
+            let expected = Vec::from(ff.encrypt(b"tweak", &flexible).unwrap());
+            let ct = ff.encrypt(b"tweak", &pt).unwrap();
+            assert_eq!(ct.bit_len(), n);
+            let packed = ct.to_bytes_le();
+            let mut expected_bytes = vec![0; n.div_ceil(8)];
+            for (i, bit) in expected.into_iter().enumerate() {
+                expected_bytes[i / 8] |= (bit as u8) << (i % 8);
+            }
+            assert_eq!(packed, expected_bytes, "{n} bits");
+            let decoded = ff.decrypt(b"tweak", &ct).unwrap();
+            assert_eq!(decoded.bit_len(), n);
+            assert_eq!(decoded.to_bytes_le(), pt.to_bytes_le());
+        }
+    }
+
+    #[test]
+    fn binary_concat_unequal_halves() {
+        let front = 0x2781a_u64;
+        let back = 0x1acd5_u64;
+        for u in 0_usize..=18 {
+            for v in 0_usize..=18 {
+                let a = BinaryOps::from_substring(&front.to_le_bytes(), 0, u);
+                let b = BinaryOps::from_substring(&back.to_le_bytes(), 0, v);
+                let expected = (front & ((1 << u) - 1)) | ((back & ((1 << v) - 1)) << u);
+                let joined = BinaryNumeralString::concat(a, b);
+                assert_eq!(joined.bit_len(), u + v);
+                assert_eq!(
+                    joined.to_bytes_le(),
+                    expected.to_le_bytes()[..(u + v).div_ceil(8)]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn binary() {
         for tv in test_vectors::get().filter(|tv| tv.binary.is_some()) {
             assert_eq!(tv.aes, AesType::AES256);
@@ -572,8 +625,8 @@ mod tests {
             };
             assert_eq!(bpt.to_bytes_le(), tvb.pt);
             assert_eq!(bct.to_bytes_le(), tvb.ct);
-            assert_eq!(bpt.0, tvb.pt);
-            assert_eq!(bct.0, tvb.ct);
+            assert_eq!(bpt.bit_len(), tvb.pt.len() * 8);
+            assert_eq!(bct.bit_len(), tvb.ct.len() * 8);
         }
     }
 }
